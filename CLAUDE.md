@@ -26,6 +26,13 @@ npm run install:env -- --project /path/to/etl-project
 > `npm run install:env` だけでは領域ルールは読み込まれません。対象プロジェクトごとに `--project` を実行してください。
 > 旧方式で `~/.claude/rules/` に入った領域ルールは、`npm run install:env` 実行時に自動で削除されます。
 
+インストーラは、配布したファイルを `~/.claude/.tfse/tf-etl-env.json` に記録します（TFSE-013）。
+
+- このパッケージが配らなくなったファイルは、次のインストールで `~/.claude/` からも削除されます。自分で編集したファイルは削除されず、警告が表示されます。
+- `npm run install:env -- --uninstall` は、記録に載っているファイルだけを削除します。共通コアやほかのパッケージのファイルは残ります。`--dry-run` を付けると、削除されるファイルの確認だけを行います。
+- `scripts/lib/` の 2 ファイルは、tf-standard-env の同名ファイルのコピーです。直すときは tf-standard-env 側を直してからコピーし直します。
+- インストーラのテストは `npm test` で実行します。一時フォルダを使うので、実際の `~/.claude/` は変更しません。
+
 ## Components
 
 | カテゴリ | 数 | 内容 |
