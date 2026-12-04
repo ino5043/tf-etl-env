@@ -8,7 +8,8 @@
   },
   "scripts": {
     "install:env": "node scripts/install.js",
-    "install:env:dry": "node scripts/install.js --dry-run"
+    "install:env:dry": "node scripts/install.js --dry-run",
+    "test": "node tests/install-global.test.js"
   },
   "keywords": [
     "claude-code",
