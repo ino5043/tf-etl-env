@@ -39,8 +39,25 @@ npm run install:env -- --project /path/to/etl-project
 |---------|---|------|
 | Agents | 6 | pipeline-architect, data-quality-reviewer, schema-designer, sla-validator, etl-tdd-guide, spark-optimizer |
 | Rules | 10 | pipeline-patterns, data-quality, schema-evolution, idempotency-patterns, lineage, partitioning, medallion-architecture, etl-testing, etl-security, sla-management |
-| Skills | 7 | pipeline-scaffold, data-contract, migration-plan, test-data-generator, spark-tuning, incident-runbook, data-profiling |
+| Skills | 17 | pipeline-scaffold, data-contract, migration-plan, test-data-generator, spark-tuning, incident-runbook, data-profiling, etl-pipeline-patterns, etl-data-quality, etl-schema-evolution, etl-idempotency, etl-lineage, etl-partitioning, etl-medallion, etl-testing-patterns, etl-security-patterns, etl-sla-management |
 | Commands | 5 | /pipeline-review, /dq-check, /schema-review, /etl-tdd, /lineage |
+
+ルールはプロジェクトの全セッションで常時読み込まれるため、原則・基準・チェックリストに絞っています（TFSE-014）。コード例は、対応するスキルの `examples.md` にあります。ルールの冒頭に、その場所が書かれています。
+
+| ルール | コード例のあるスキル |
+|--------|---------------------|
+| pipeline-patterns | etl-pipeline-patterns |
+| data-quality | etl-data-quality |
+| schema-evolution | etl-schema-evolution |
+| idempotency-patterns | etl-idempotency |
+| lineage | etl-lineage |
+| partitioning | etl-partitioning |
+| medallion-architecture | etl-medallion |
+| etl-testing | etl-testing-patterns |
+| etl-security | etl-security-patterns |
+| sla-management | etl-sla-management |
+
+ルールが指すコード例は `~/.claude/skills/` にあるため、`--project` だけでなく、`npm run install:env`（グローバル）も実行してください。
 
 ## Key Principles
 
@@ -52,8 +69,9 @@ npm run install:env -- --project /path/to/etl-project
 ## このリポジトリで作業するときに読み込む ETL ルール
 
 このリポジトリ（デモ `demo/manufacturing-iot/` を含む）で作業するときは、次の ETL ルールを読み込む。
-共通ルール（約 7.7 万字）と ETL ルール全 10 個（約 12.3 万字）を合わせると指示ファイルの上限（15 万字）を超えるため、
+共通ルール（約 7.7 万字）と ETL ルール全 10 個（当時約 12.3 万字）を合わせると指示ファイルの上限（15 万字）を超えるため、
 Fabric / パイプライン開発に直結する 5 つだけを常時読み込む（TFSE-009 補足）。
+ETL ルールは TFSE-014 で全 10 個・約 6.2 万字に軽量化したが、この読み込み方は変えていない。
 
 @rules/pipeline-patterns.md
 @rules/medallion-architecture.md

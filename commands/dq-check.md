@@ -97,3 +97,4 @@ models:
 - チェック定義はバージョン管理リポジトリで管理する
 - CI/CD パイプラインに品質チェックを組み込み、違反時にパイプラインを停止する
 - 品質チェックの実行結果は構造化ログで出力する
+- 6 次元の検証関数と Great Expectations のコード例は `~/.claude/skills/etl-data-quality/examples.md` にある

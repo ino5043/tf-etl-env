@@ -95,3 +95,4 @@ schema-designer エージェントが以下の観点でレビューを実行す�
 - Medallion レイヤーごとにスキーマ設計の基準が異なる（Bronze は生データ保持優先、Gold は分析最適化優先）
 - パーティションキーはクエリパターンに基づいて選択する
 - スキーマ変更時は `/migration-plan` スキルと併用して影響分析を行う
+- SCD とスキーマ進化のコード例は `~/.claude/skills/etl-schema-evolution/examples.md`、パーティションのコード例は `~/.claude/skills/etl-partitioning/examples.md` にある

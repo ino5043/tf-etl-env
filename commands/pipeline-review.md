@@ -93,3 +93,4 @@ pipeline-architect と data-quality-reviewer エージェントを並列起動�
 - 両エージェントのレビュー結果を統合し、重複する指摘は集約する
 - Critical / High の指摘がある場合は、修正が完了するまでマージしない
 - レビュー結果は PR コメントまたはレビューレポートとして記録する
+- パイプラインパターン・Medallion・冪等性・データ品質のコード例は、`~/.claude/skills/` の `etl-pipeline-patterns`、`etl-medallion`、`etl-idempotency`、`etl-data-quality` の `examples.md` にある

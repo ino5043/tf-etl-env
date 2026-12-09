@@ -714,3 +714,5 @@ python -m pytest -m "not slow"   # 遅いテスト以外
 - `~/.claude/rules/testing.md`
 - `~/.claude/rules/test-evidence.md`
 - `~/.claude/rules/error-handling.md`
+- `~/.claude/skills/etl-testing-patterns/examples.md`（フィクスチャ、Unit / Integration / Performance Test、pytest 設定のコード例）
+- `~/.claude/skills/etl-data-quality/examples.md`（品質チェックと Great Expectations のコード例）

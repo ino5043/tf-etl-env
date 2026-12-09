@@ -445,3 +445,5 @@ ON orders (customer_id, order_date, status);
 - `agents/pipeline-architect.md`
 - `~/.claude/rules/domain-driven.md`
 - `~/.claude/rules/tradeoffs.md`
+- `~/.claude/skills/etl-schema-evolution/examples.md`（段階的廃止、SCD Type 1 / 2 / 3、スキーマ進化のコード例）
+- `~/.claude/skills/etl-partitioning/examples.md`（パーティション、ファイルフォーマット、Z-order のコード例）

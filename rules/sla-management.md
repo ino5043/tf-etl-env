@@ -2,6 +2,8 @@
 
 ETL パイプラインの SLA（Service Level Agreement）を定義・監視・報告するためのルール。データの鮮度、完全性、可用性を約束し、その達成状況を追跡する。
 
+実装例（テーブル別 SLA の定義、鮮度・完全性のチェックとメトリクスの収集、アラートの生成、障害復旧手順（ランブック）のテンプレート、週次 SLA レポートの生成と出力形式、可用性の計算）は `~/.claude/skills/etl-sla-management/examples.md` にある。SLA の監視・アラート・レポートを実装するときや、ランブックを書くときに読む。
+
 ---
 
 ## 1. SLA 定義テンプレート
@@ -22,198 +24,23 @@ ETL パイプラインの SLA（Service Level Agreement）を定義・監視・�
 
 ### テーブル別 SLA
 
-```python
-from dataclasses import dataclass
-from datetime import time
-
-@dataclass(frozen=True)
-class TableSLA:
-    table_name: str
-    freshness_deadline: time    # この時刻までにデータが利用可能
-    max_delay_hours: int        # 最大許容遅延（時間）
-    completeness_threshold: float  # 完全性の閾値（0.0 - 1.0）
-    quality_score_min: float    # 品質スコアの最低値
-    availability_target: float  # 可用性目標（0.0 - 1.0）
-
-# SLA 定義
-TABLE_SLAS = [
-    TableSLA(
-        table_name="gold.daily_sales_summary",
-        freshness_deadline=time(9, 0),  # 09:00 JST
-        max_delay_hours=3,
-        completeness_threshold=0.999,
-        quality_score_min=95.0,
-        availability_target=0.995
-    ),
-    TableSLA(
-        table_name="gold.customer_features",
-        freshness_deadline=time(10, 0),  # 10:00 JST
-        max_delay_hours=4,
-        completeness_threshold=0.99,
-        quality_score_min=90.0,
-        availability_target=0.99
-    ),
-    TableSLA(
-        table_name="silver.orders",
-        freshness_deadline=time(7, 0),  # 07:00 JST
-        max_delay_hours=1,
-        completeness_threshold=0.999,
-        quality_score_min=95.0,
-        availability_target=0.999
-    ),
-]
-```
+テーブルごとに、鮮度の期限（この時刻までにデータが利用可能）、最大許容遅延（時間）、完全性の閾値、品質スコアの最低値、可用性目標を定義する。
 
 ---
 
 ## 2. モニタリング設計
 
-### 2.1 SLA メトリクスの収集
+### 2.1 SLA の判定
 
-```python
-from datetime import datetime, time, timedelta
-from dataclasses import dataclass, asdict
-import json
+| 項目 | 合格の条件 |
+|------|----------|
+| 鮮度 | テーブルの最新日付が期待日付以上で、かつ期限の時刻までに確認できた。データが無ければ不合格。期限を過ぎた時間を遅延時間として記録する |
+| 完全性 | 必須カラムの非 NULL 率（全セル数に対する比率）が閾値以上。閾値の既定値は 99.9%。空のテーブルは不合格 |
+| 品質 | 品質スコアが最低値以上 |
+| 処理時間 | パイプラインの所要時間が最大許容遅延以内 |
+| 総合 | 上の 4 項目すべてが合格 |
 
-@dataclass
-class SLAMetrics:
-    table_name: str
-    check_timestamp: str
-    freshness_met: bool
-    freshness_actual_delay_hours: float
-    completeness_rate: float
-    completeness_met: bool
-    quality_score: float
-    quality_met: bool
-    pipeline_duration_minutes: float
-    latency_met: bool
-    overall_sla_met: bool
-
-def check_freshness_sla(
-    spark,
-    table_name: str,
-    date_column: str,
-    expected_date: str,
-    deadline: time
-) -> dict:
-    """データ鮮度 SLA のチェック"""
-    from pyspark.sql.functions import max as spark_max
-
-    now = datetime.now()
-    deadline_dt = datetime.combine(now.date(), deadline)
-
-    # テーブルの最新日付を取得
-    latest_date = (
-        spark.read.table(table_name)
-        .agg(spark_max(col(date_column)))
-        .collect()[0][0]
-    )
-
-    if latest_date is None:
-        return {
-            "met": False,
-            "latest_date": None,
-            "expected_date": expected_date,
-            "delay_hours": None,
-            "message": "No data found in table"
-        }
-
-    is_fresh = str(latest_date) >= expected_date
-    is_on_time = now <= deadline_dt if is_fresh else False
-    delay_hours = max(0, (now - deadline_dt).total_seconds() / 3600) if not is_on_time else 0
-
-    return {
-        "met": is_fresh and is_on_time,
-        "latest_date": str(latest_date),
-        "expected_date": expected_date,
-        "checked_at": now.isoformat(),
-        "deadline": deadline.isoformat(),
-        "delay_hours": round(delay_hours, 2),
-    }
-
-
-def check_completeness_sla(
-    spark,
-    table_name: str,
-    required_columns: list[str],
-    threshold: float = 0.999
-) -> dict:
-    """完全性 SLA のチェック"""
-    df = spark.read.table(table_name)
-    total = df.count()
-
-    if total == 0:
-        return {"met": False, "completeness_rate": 0, "message": "Empty table"}
-
-    null_counts = {}
-    for column in required_columns:
-        null_count = df.filter(col(column).isNull()).count()
-        null_counts[column] = null_count
-
-    total_nulls = sum(null_counts.values())
-    total_checks = total * len(required_columns)
-    completeness_rate = (total_checks - total_nulls) / total_checks
-
-    return {
-        "met": completeness_rate >= threshold,
-        "completeness_rate": round(completeness_rate, 6),
-        "threshold": threshold,
-        "null_counts_by_column": null_counts,
-        "total_records": total
-    }
-
-
-def collect_sla_metrics(
-    spark,
-    table_sla: "TableSLA",
-    pipeline_start: datetime,
-    pipeline_end: datetime,
-    quality_score: float,
-    expected_date: str
-) -> SLAMetrics:
-    """SLA メトリクスの統合収集"""
-    # 鮮度チェック
-    freshness = check_freshness_sla(
-        spark, table_sla.table_name, "process_date",
-        expected_date, table_sla.freshness_deadline
-    )
-
-    # 完全性チェック
-    completeness = check_completeness_sla(
-        spark, table_sla.table_name,
-        required_columns=["order_id", "customer_id", "order_date"],
-        threshold=table_sla.completeness_threshold
-    )
-
-    # 処理時間
-    duration_minutes = (pipeline_end - pipeline_start).total_seconds() / 60
-    latency_met = duration_minutes <= table_sla.max_delay_hours * 60
-
-    # 品質チェック
-    quality_met = quality_score >= table_sla.quality_score_min
-
-    # 総合判定
-    overall = all([
-        freshness["met"],
-        completeness["met"],
-        quality_met,
-        latency_met
-    ])
-
-    return SLAMetrics(
-        table_name=table_sla.table_name,
-        check_timestamp=datetime.utcnow().isoformat(),
-        freshness_met=freshness["met"],
-        freshness_actual_delay_hours=freshness["delay_hours"],
-        completeness_rate=completeness["completeness_rate"],
-        completeness_met=completeness["met"],
-        quality_score=quality_score,
-        quality_met=quality_met,
-        pipeline_duration_minutes=round(duration_minutes, 2),
-        latency_met=latency_met,
-        overall_sla_met=overall
-    )
-```
+- SLA メトリクスは `meta.sla_metrics` にテーブルごと・実行ごとに記録し、レポートの集計元にする
 
 ### 2.2 アラート設計
 
@@ -226,354 +53,51 @@ def collect_sla_metrics(
 | パイプライン失敗 | - | 即時 | Slack + PagerDuty |
 | 件数異常 | 前日比 +/-30% | 前日比 +/-50% | Slack #data-alerts |
 
-```python
-from enum import Enum
-
-class AlertSeverity(Enum):
-    INFO = "info"
-    WARNING = "warning"
-    CRITICAL = "critical"
-
-@dataclass(frozen=True)
-class Alert:
-    severity: AlertSeverity
-    title: str
-    message: str
-    metric_name: str
-    actual_value: float
-    threshold_value: float
-    table_name: str
-    timestamp: str
-
-def evaluate_alerts(metrics: SLAMetrics, sla: "TableSLA") -> list[Alert]:
-    """SLA メトリクスからアラートを生成"""
-    alerts = []
-    now = datetime.utcnow().isoformat()
-
-    # 鮮度アラート
-    if not metrics.freshness_met:
-        severity = (
-            AlertSeverity.CRITICAL
-            if metrics.freshness_actual_delay_hours > 2
-            else AlertSeverity.WARNING
-        )
-        alerts.append(Alert(
-            severity=severity,
-            title=f"Data Freshness SLA Breach: {metrics.table_name}",
-            message=f"Data is {metrics.freshness_actual_delay_hours:.1f} hours behind schedule",
-            metric_name="freshness_delay_hours",
-            actual_value=metrics.freshness_actual_delay_hours,
-            threshold_value=0,
-            table_name=metrics.table_name,
-            timestamp=now
-        ))
-
-    # 完全性アラート
-    if not metrics.completeness_met:
-        severity = (
-            AlertSeverity.CRITICAL
-            if metrics.completeness_rate < 0.99
-            else AlertSeverity.WARNING
-        )
-        alerts.append(Alert(
-            severity=severity,
-            title=f"Completeness SLA Breach: {metrics.table_name}",
-            message=f"Completeness rate {metrics.completeness_rate:.4%} below threshold {sla.completeness_threshold:.4%}",
-            metric_name="completeness_rate",
-            actual_value=metrics.completeness_rate,
-            threshold_value=sla.completeness_threshold,
-            table_name=metrics.table_name,
-            timestamp=now
-        ))
-
-    # 品質スコアアラート
-    if not metrics.quality_met:
-        severity = (
-            AlertSeverity.CRITICAL
-            if metrics.quality_score < 80
-            else AlertSeverity.WARNING
-        )
-        alerts.append(Alert(
-            severity=severity,
-            title=f"Quality Score SLA Breach: {metrics.table_name}",
-            message=f"Quality score {metrics.quality_score:.1f} below minimum {sla.quality_score_min:.1f}",
-            metric_name="quality_score",
-            actual_value=metrics.quality_score,
-            threshold_value=sla.quality_score_min,
-            table_name=metrics.table_name,
-            timestamp=now
-        ))
-
-    return alerts
-```
+- アラートには、重大度（INFO / WARNING / CRITICAL）、タイトル、メッセージ、メトリクス名、実測値、閾値、テーブル名、日時を含める
 
 ---
 
 ## 3. エスカレーションフロー
 
-### L1 → L2 → L3 エスカレーション
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  L1: 自動対応（0〜15分）                                      │
-│  ・自動リトライ（最大3回）                                     │
-│  ・Slack #data-alerts に通知                                  │
-│  ・ランブック自動実行（再起動、キャッシュクリア）                  │
-├──────────────────────────────────────────────────────────────┤
-│  L2: データエンジニア対応（15分〜2時間）                        │
-│  ・エンジニアが手動調査                                        │
-│  ・エラーログの分析                                            │
-│  ・手動リトライ / データ修正                                    │
-│  ・Slack で状況報告（30分ごと）                                 │
-├──────────────────────────────────────────────────────────────┤
-│  L3: 管理者・アーキテクト対応（2時間超）                        │
-│  ・根本原因分析（RCA）                                        │
-│  ・外部ベンダーへのエスカレーション                              │
-│  ・ステークホルダーへの影響報告                                  │
-│  ・恒久対策の策定                                              │
-└──────────────────────────────────────────────────────────────┘
-```
-
 | レベル | 対応時間 | 対応者 | アクション |
 |--------|---------|--------|-----------|
-| L1 | 0〜15分 | 自動 | リトライ、通知、ランブック実行 |
-| L2 | 15分〜2時間 | データエンジニア | 手動調査、修正、リトライ |
-| L3 | 2時間超 | 管理者 / アーキテクト | RCA、ベンダー連絡、影響報告 |
+| L1 | 0〜15分 | 自動 | 自動リトライ（最大3回）、Slack #data-alerts に通知、ランブック自動実行（再起動、キャッシュクリア） |
+| L2 | 15分〜2時間 | データエンジニア | 手動調査、エラーログの分析、手動リトライ / データ修正、Slack で状況報告（30分ごと） |
+| L3 | 2時間超 | 管理者 / アーキテクト | 根本原因分析（RCA）、外部ベンダーへのエスカレーション、ステークホルダーへの影響報告、恒久対策の策定 |
 
 ---
 
-## 4. 障害復旧手順テンプレート
+## 4. 障害復旧手順（ランブック）
 
-### ランブック（Runbook）
+パイプラインごとにランブックを作り、次の段階を書く。
 
-```markdown
-## 障害復旧手順: pipeline_daily_orders
-
-### 1. 初期診断（L1: 5分以内）
-
-1. パイプラインのステータスを確認
-   ```bash
-   # Airflow
-   airflow dags list-runs -d pipeline_daily_orders --state failed
-
-   # Databricks
-   databricks jobs list --output json | jq '.[] | select(.settings.name == "pipeline_daily_orders")'
-   ```
-
-2. エラーログを確認
-   ```bash
-   # 直近のエラーログを検索
-   databricks jobs get-run-output --run-id <RUN_ID>
-   ```
-
-3. エラーの分類
-   - [ ] データソースの問題（接続エラー、データ遅延）
-   - [ ] 変換エラー（スキーマ変更、データ品質）
-   - [ ] インフラの問題（容量不足、ネットワーク）
-   - [ ] 権限の問題（トークン期限切れ、アクセス拒否）
-
-### 2. 自動リカバリ（L1: 15分以内）
-
-1. パイプラインの再実行
-   ```bash
-   # 手動トリガー（冪等性が確保されているため安全）
-   airflow dags trigger pipeline_daily_orders \
-     --conf '{"process_date": "2026-03-10"}'
-   ```
-
-2. 再実行後のデータ検証
-   ```sql
-   -- レコード件数の確認
-   SELECT process_date, COUNT(*) AS record_count
-   FROM gold.daily_sales_summary
-   WHERE process_date = '2026-03-10';
-
-   -- 前日比の確認
-   SELECT
-       process_date,
-       COUNT(*) AS today_count,
-       LAG(COUNT(*)) OVER (ORDER BY process_date) AS yesterday_count,
-       ROUND((COUNT(*) - LAG(COUNT(*)) OVER (ORDER BY process_date))
-             / LAG(COUNT(*)) OVER (ORDER BY process_date) * 100, 2) AS change_pct
-   FROM gold.daily_sales_summary
-   GROUP BY process_date
-   ORDER BY process_date DESC
-   LIMIT 7;
-   ```
-
-### 3. 手動復旧（L2: 2時間以内）
-
-1. ソースデータの確認
-   ```python
-   # ソースデータの到着確認
-   source_files = dbutils.fs.ls("/mnt/source/orders/2026-03-10/")
-   print(f"Source files: {len(source_files)}")
-
-   # ソースデータのサンプル確認
-   spark.read.csv("/mnt/source/orders/2026-03-10/").show(5)
-   ```
-
-2. Delta Lake タイムトラベルによるロールバック
-   ```sql
-   -- 変更前のバージョンを確認
-   DESCRIBE HISTORY gold.daily_sales_summary;
-
-   -- 正常なバージョンに戻す
-   RESTORE TABLE gold.daily_sales_summary TO VERSION AS OF 42;
-   ```
-
-### 4. 復旧確認
-
-- [ ] データが正常にロードされたか
-- [ ] レコード件数が期待値と一致するか
-- [ ] 品質スコアが閾値以上か
-- [ ] 下流のダッシュボードが正常に表示されるか
-- [ ] ステークホルダーに復旧完了を通知したか
-```
+| 段階 | 目安 | 内容 |
+|------|------|------|
+| 1. 初期診断 | L1: 5分以内 | パイプラインのステータスとエラーログを確認し、エラーを分類する（データソース / 変換 / インフラ / 権限） |
+| 2. 自動リカバリ | L1: 15分以内 | 処理日を指定して再実行する（冪等性が確保されている前提）。再実行後にレコード件数と前日比を検証する |
+| 3. 手動復旧 | L2: 2時間以内 | ソースデータの到着と内容を確認する。必要ならタイムトラベル（`RESTORE TABLE`）で正常なバージョンに戻す |
+| 4. 復旧確認 | — | データのロード、件数、品質スコア、下流ダッシュボードを確認し、ステークホルダーに復旧完了を通知する |
 
 ---
 
-## 5. SLA レポートテンプレート
+## 5. SLA レポート
 
-### 週次 SLA レポート
+週次 SLA レポートには次を載せる。
 
-```python
-def generate_weekly_sla_report(
-    spark,
-    start_date: str,
-    end_date: str,
-    table_slas: list["TableSLA"]
-) -> dict:
-    """週次 SLA レポートの生成"""
-    report = {
-        "report_period": {"start": start_date, "end": end_date},
-        "generated_at": datetime.utcnow().isoformat(),
-        "summary": {},
-        "tables": {}
-    }
-
-    total_checks = 0
-    total_met = 0
-
-    for sla in table_slas:
-        # メトリクスの集計
-        metrics_df = spark.sql(f"""
-            SELECT
-                COUNT(*) AS total_runs,
-                SUM(CASE WHEN overall_sla_met THEN 1 ELSE 0 END) AS sla_met_count,
-                AVG(freshness_actual_delay_hours) AS avg_delay_hours,
-                AVG(completeness_rate) AS avg_completeness,
-                AVG(quality_score) AS avg_quality_score,
-                AVG(pipeline_duration_minutes) AS avg_duration_minutes,
-                MAX(pipeline_duration_minutes) AS max_duration_minutes
-            FROM meta.sla_metrics
-            WHERE table_name = '{sla.table_name}'
-              AND check_date BETWEEN '{start_date}' AND '{end_date}'
-        """).collect()[0]
-
-        total_runs = metrics_df.total_runs or 0
-        sla_met = metrics_df.sla_met_count or 0
-        achievement_rate = (sla_met / total_runs * 100) if total_runs > 0 else 0
-
-        total_checks += total_runs
-        total_met += sla_met
-
-        report["tables"][sla.table_name] = {
-            "total_runs": total_runs,
-            "sla_met": sla_met,
-            "achievement_rate": round(achievement_rate, 2),
-            "avg_delay_hours": round(metrics_df.avg_delay_hours or 0, 2),
-            "avg_completeness": round((metrics_df.avg_completeness or 0) * 100, 4),
-            "avg_quality_score": round(metrics_df.avg_quality_score or 0, 2),
-            "avg_duration_minutes": round(metrics_df.avg_duration_minutes or 0, 2),
-            "max_duration_minutes": round(metrics_df.max_duration_minutes or 0, 2),
-        }
-
-    overall_rate = (total_met / total_checks * 100) if total_checks > 0 else 0
-    report["summary"] = {
-        "overall_achievement_rate": round(overall_rate, 2),
-        "total_pipeline_runs": total_checks,
-        "sla_met_count": total_met,
-        "sla_breach_count": total_checks - total_met,
-    }
-
-    return report
-```
-
-### レポート出力形式
-
-```markdown
-## 週次 SLA レポート: 2026-03-04 〜 2026-03-10
-
-### サマリー
-
-| 指標 | 値 |
-|------|-----|
-| 総合 SLA 達成率 | 97.14% |
-| パイプライン実行回数 | 35 |
-| SLA 達成回数 | 34 |
-| SLA 違反回数 | 1 |
-
-### テーブル別詳細
-
-| テーブル | 達成率 | 平均遅延 | 平均完全性 | 平均品質 | 平均処理時間 |
-|---------|--------|---------|-----------|---------|------------|
-| gold.daily_sales_summary | 100% | 0.0h | 99.98% | 97.5 | 45min |
-| gold.customer_features | 85.7% | 0.3h | 99.90% | 93.2 | 62min |
-| silver.orders | 100% | 0.0h | 99.99% | 98.1 | 22min |
-
-### SLA 違反の詳細
-
-| 日付 | テーブル | 違反種別 | 詳細 |
-|------|---------|---------|------|
-| 2026-03-07 | gold.customer_features | 鮮度 | ソースデータの遅延（1.5時間超過） |
-
-### 改善アクション
-1. customer_features のソースデータ到着時刻を監視に追加
-2. ソースシステムチームと SLA の再調整を協議
-```
+| 節 | 内容 |
+|----|------|
+| サマリー | 総合 SLA 達成率、パイプライン実行回数、SLA 達成回数、SLA 違反回数 |
+| テーブル別詳細 | 達成率、平均遅延、平均完全性、平均品質、平均処理時間（と最大処理時間） |
+| SLA 違反の詳細 | 日付、テーブル、違反種別、詳細 |
+| 改善アクション | 違反への対策 |
 
 ---
 
 ## 6. 可用性の計算
 
-```python
-def calculate_availability(
-    spark,
-    table_name: str,
-    start_date: str,
-    end_date: str,
-    expected_daily_updates: int = 1
-) -> dict:
-    """可用性（稼働率）の計算"""
-    # 期間中の期待される更新回数
-    from datetime import datetime
-    start = datetime.strptime(start_date, "%Y-%m-%d")
-    end = datetime.strptime(end_date, "%Y-%m-%d")
-    total_days = (end - start).days + 1
-    expected_total = total_days * expected_daily_updates
-
-    # 実際に成功した更新回数
-    actual_success = spark.sql(f"""
-        SELECT COUNT(*) AS cnt
-        FROM meta.pipeline_execution_log
-        WHERE table_name = '{table_name}'
-          AND status = 'SUCCESS'
-          AND execution_date BETWEEN '{start_date}' AND '{end_date}'
-    """).collect()[0]["cnt"]
-
-    availability = actual_success / expected_total if expected_total > 0 else 0
-
-    return {
-        "table_name": table_name,
-        "period": {"start": start_date, "end": end_date},
-        "expected_updates": expected_total,
-        "successful_updates": actual_success,
-        "failed_updates": expected_total - actual_success,
-        "availability_rate": round(availability * 100, 4),
-        "meets_sla": availability >= 0.995  # 99.5% 目標
-    }
-```
+- 可用性 = 期間中に成功した更新回数 ÷ 期待される更新回数（日数 × 1 日あたりの更新回数）
+- 成功回数は実行ログ（`meta.pipeline_execution_log` の `SUCCESS`）から数える
+- 目標は 99.5%
 
 ---
 

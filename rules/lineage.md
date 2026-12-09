@@ -2,6 +2,8 @@
 
 データの出自と変換の流れを追跡し、影響分析とガバナンスを実現するためのルール。リネージの記録方法からメタデータカタログの設計まで網羅する。
 
+実装例（テーブル / カラム / 値レベルのリネージ定義、YAML 定義、sqlglot による SQL パース、影響分析のグラフ、TBLPROPERTIES とカラムコメント、Unity Catalog のタグ、Purview REST API、Mermaid のリネージ図）は `~/.claude/skills/etl-lineage/examples.md` にある。リネージやメタデータを記録・可視化するときに読む。
+
 ---
 
 ## 1. リネージの3レベル
@@ -12,110 +14,15 @@
 | カラムレベル | カラム間のマッピング | 特定カラムがどのソースカラムから来たか | 中程度 |
 | 値レベル | 個々のレコードの変換履歴 | 特定の値がどのように計算されたか | 高い |
 
-### 1.1 テーブルレベルリネージ
-
-```python
-from dataclasses import dataclass, field
-
-@dataclass(frozen=True)
-class TableLineage:
-    table_name: str
-    source_tables: list[str]
-    transformation: str
-    pipeline_name: str
-    schedule: str
-
-# リネージの定義例
-lineage_registry = [
-    TableLineage(
-        table_name="silver.orders_cleaned",
-        source_tables=["bronze.raw_orders"],
-        transformation="型変換, NULL除去, 重複排除",
-        pipeline_name="pipeline_orders_bronze_to_silver",
-        schedule="daily 06:00"
-    ),
-    TableLineage(
-        table_name="gold.daily_sales_summary",
-        source_tables=["silver.orders_cleaned", "silver.products", "silver.customers"],
-        transformation="JOIN + 日次集計",
-        pipeline_name="pipeline_daily_sales",
-        schedule="daily 07:00"
-    ),
-]
-```
-
-### 1.2 カラムレベルリネージ
-
-```python
-@dataclass(frozen=True)
-class ColumnLineage:
-    target_table: str
-    target_column: str
-    source_table: str
-    source_column: str
-    transformation: str  # "direct", "derived", "aggregated", "constant"
-    expression: str | None = None
-
-# カラムリネージの定義例
-column_lineage = [
-    ColumnLineage(
-        target_table="gold.daily_sales_summary",
-        target_column="total_revenue",
-        source_table="silver.orders_cleaned",
-        source_column="order_amount",
-        transformation="aggregated",
-        expression="SUM(order_amount)"
-    ),
-    ColumnLineage(
-        target_table="silver.orders_cleaned",
-        target_column="order_date",
-        source_table="bronze.raw_orders",
-        source_column="order_timestamp",
-        transformation="derived",
-        expression="CAST(order_timestamp AS DATE)"
-    ),
-    ColumnLineage(
-        target_table="silver.orders_cleaned",
-        target_column="customer_name",
-        source_table="bronze.raw_orders",
-        source_column="customer_name",
-        transformation="direct",
-        expression=None
-    ),
-]
-```
-
-### 1.3 値レベルリネージ
-
-個々のレコードがどのソースレコードから派生したかを追跡する。監査要件が厳しい場合に使用。
-
-```python
-from pyspark.sql.functions import col, lit, sha2, concat_ws, array
-
-def add_value_lineage(df, source_name: str, key_columns: list[str]):
-    """レコードにリネージ情報を付与"""
-    return df.withColumn(
-        "_lineage_source", lit(source_name)
-    ).withColumn(
-        "_lineage_source_key",
-        sha2(concat_ws("||", *[col(c).cast("string") for c in key_columns]), 256)
-    ).withColumn(
-        "_lineage_timestamp", current_timestamp()
-    )
-
-# 使用例: 変換パイプラインでリネージを伝播
-raw_df = add_value_lineage(
-    spark.read.table("bronze.raw_orders"),
-    source_name="bronze.raw_orders",
-    key_columns=["order_id"]
-)
-```
+| レベル | 記録する項目 |
+|--------|------------|
+| テーブルレベル | ターゲットテーブル、ソーステーブル、変換内容、パイプライン名、スケジュール |
+| カラムレベル | ターゲットのテーブル・カラム、ソースのテーブル・カラム、変換種別（`direct` / `derived` / `aggregated` / `constant`）、式 |
+| 値レベル | 監査要件が厳しい場合に使う。`_lineage_source`（ソース名）、`_lineage_source_key`（キー列を `\|\|` で連結した SHA-256）、`_lineage_timestamp` をレコードに付与する |
 
 ---
 
 ## 2. リネージ記録の方法
-
-### 手動 vs 自動
 
 | 方式 | メリット | デメリット | 適用場面 |
 |------|---------|----------|---------|
@@ -123,90 +30,8 @@ raw_df = add_value_lineage(
 | 自動（SQL パース） | 常に最新、漏れなし | パース精度の限界 | 大規模 |
 | ハイブリッド | 自動を基本に手動で補完 | 運用コストが中程度 | 推奨 |
 
-### 手動リネージ定義（YAML）
-
-```yaml
-# lineage/orders_pipeline.yaml
-pipeline:
-  name: orders_bronze_to_gold
-  owner: data-engineering-team
-  schedule: "0 6 * * *"
-
-lineage:
-  - target: silver.orders_cleaned
-    sources:
-      - bronze.raw_orders
-    transformation: |
-      - NULL除去 (order_id, customer_id)
-      - 型変換 (order_timestamp → DATE)
-      - 重複排除 (order_id 基準)
-    columns:
-      - target: order_id
-        source: bronze.raw_orders.order_id
-        type: direct
-      - target: order_date
-        source: bronze.raw_orders.order_timestamp
-        type: derived
-        expression: "CAST(order_timestamp AS DATE)"
-      - target: total_amount
-        source: bronze.raw_orders.unit_price, bronze.raw_orders.quantity
-        type: derived
-        expression: "unit_price * quantity"
-
-  - target: gold.daily_sales_summary
-    sources:
-      - silver.orders_cleaned
-      - silver.products
-      - silver.customers
-    transformation: |
-      - orders JOIN products ON product_id
-      - orders JOIN customers ON customer_id
-      - GROUP BY order_date で日次集計
-```
-
-### 自動リネージ収集（SQL パース）
-
-```python
-import sqlglot
-from sqlglot import exp
-
-def extract_table_lineage_from_sql(sql: str) -> dict:
-    """SQL 文からテーブルレベルのリネージを抽出"""
-    parsed = sqlglot.parse_one(sql)
-
-    # ソーステーブルの抽出
-    source_tables = set()
-    for table in parsed.find_all(exp.Table):
-        source_tables.add(f"{table.db}.{table.name}" if table.db else table.name)
-
-    # ターゲットテーブルの抽出（INSERT INTO / CREATE TABLE AS SELECT）
-    target_table = None
-    if isinstance(parsed, exp.Insert):
-        target = parsed.find(exp.Table)
-        if target:
-            target_table = f"{target.db}.{target.name}" if target.db else target.name
-            source_tables.discard(target_table)
-
-    return {
-        "target": target_table,
-        "sources": list(source_tables)
-    }
-
-# 使用例
-sql = """
-INSERT INTO gold.daily_sales_summary
-SELECT
-    o.order_date,
-    p.category,
-    SUM(o.amount) AS total_amount
-FROM silver.orders_cleaned o
-JOIN silver.products p ON o.product_id = p.product_id
-GROUP BY o.order_date, p.category
-"""
-
-lineage = extract_table_lineage_from_sql(sql)
-# {'target': 'gold.daily_sales_summary', 'sources': ['silver.orders_cleaned', 'silver.products']}
-```
+- 手動定義の YAML は、パイプライン（名前、オーナー、スケジュール）と、ターゲットごとのソース・変換内容・カラムのマッピング（ソース、種別、式）を持つ
+- 自動収集は SQL をパースし（sqlglot など）、INSERT 先をターゲット、それ以外の参照テーブルをソースとする
 
 ---
 
@@ -214,68 +39,7 @@ lineage = extract_table_lineage_from_sql(sql)
 
 あるテーブルやカラムを変更した際に、影響を受ける下流を特定する。
 
-```python
-from collections import defaultdict
-
-class LineageGraph:
-    """リネージの有向グラフ"""
-
-    def __init__(self):
-        self._downstream: dict[str, set[str]] = defaultdict(set)
-        self._upstream: dict[str, set[str]] = defaultdict(set)
-
-    def add_edge(self, source: str, target: str):
-        self._downstream[source].add(target)
-        self._upstream[target].add(source)
-
-    def get_downstream_impact(self, table: str) -> list[str]:
-        """指定テーブルの変更が影響する下流テーブルを全て取得（再帰的）"""
-        visited = set()
-        queue = [table]
-
-        while queue:
-            current = queue.pop(0)
-            if current in visited:
-                continue
-            visited.add(current)
-            for downstream in self._downstream.get(current, []):
-                queue.append(downstream)
-
-        visited.discard(table)  # 自分自身は除外
-        return sorted(visited)
-
-    def get_upstream_sources(self, table: str) -> list[str]:
-        """指定テーブルの上流ソースを全て取得（再帰的）"""
-        visited = set()
-        queue = [table]
-
-        while queue:
-            current = queue.pop(0)
-            if current in visited:
-                continue
-            visited.add(current)
-            for upstream in self._upstream.get(current, []):
-                queue.append(upstream)
-
-        visited.discard(table)
-        return sorted(visited)
-
-# 使用例
-graph = LineageGraph()
-graph.add_edge("bronze.raw_orders", "silver.orders_cleaned")
-graph.add_edge("bronze.raw_products", "silver.products")
-graph.add_edge("silver.orders_cleaned", "gold.daily_sales")
-graph.add_edge("silver.products", "gold.daily_sales")
-graph.add_edge("gold.daily_sales", "gold.monthly_report")
-
-# bronze.raw_orders を変更した場合の影響範囲
-impact = graph.get_downstream_impact("bronze.raw_orders")
-# ['gold.daily_sales', 'gold.monthly_report', 'silver.orders_cleaned']
-
-# gold.monthly_report の上流ソース
-sources = graph.get_upstream_sources("gold.monthly_report")
-# ['bronze.raw_orders', 'bronze.raw_products', 'gold.daily_sales', 'silver.orders_cleaned', 'silver.products']
-```
+- リネージを有向グラフとして持ち、指定テーブルの下流（影響範囲）と上流（ソース）を再帰的にすべて取得できるようにする
 
 ---
 
@@ -310,148 +74,23 @@ sources = graph.get_upstream_sources("gold.monthly_report")
 | 値の例 | サンプル値 | `CUST-001`, `CUST-002` |
 | リネージ | ソースカラム | `bronze.raw_orders.customer_id` |
 
-```python
-# メタデータをテーブルコメントとして記録（Delta Lake）
-spark.sql("""
-    ALTER TABLE silver.orders_cleaned
-    SET TBLPROPERTIES (
-        'description' = 'クレンジング済み注文データ',
-        'owner' = 'data-engineering-team',
-        'layer' = 'silver',
-        'update_frequency' = 'daily',
-        'sla' = 'T+1',
-        'retention' = '3 years',
-        'pii_columns' = 'customer_name,email',
-        'quality_score' = '97.5'
-    )
-""")
-
-# カラムコメント
-spark.sql("""
-    ALTER TABLE silver.orders_cleaned
-    ALTER COLUMN customer_id COMMENT '顧客を一意に識別するID（Non-PII）'
-""")
-spark.sql("""
-    ALTER TABLE silver.orders_cleaned
-    ALTER COLUMN order_date COMMENT '注文日（bronze.raw_orders.order_timestamp から DATE に変換）'
-""")
-```
+- Delta Lake では、テーブルメタデータを `TBLPROPERTIES`（`description`、`owner`、`layer`、`update_frequency`、`sla`、`retention`、`pii_columns`、`quality_score`）に、カラムの説明（PII 分類と変換元を含む）をカラムコメントに記録する
 
 ---
 
 ## 5. Unity Catalog / Purview でのリネージ管理
 
-### Databricks Unity Catalog
-
-```sql
--- Unity Catalog でのテーブルリネージは自動的に収集される
--- Spark SQL / DataFrame API の実行から自動的にリネージが記録される
-
--- テーブルにタグを付与
-ALTER TABLE catalog.schema.orders SET TAGS ('pii' = 'true', 'layer' = 'silver');
-
--- カラムにタグを付与
-ALTER TABLE catalog.schema.orders ALTER COLUMN email SET TAGS ('pii_type' = 'email');
-```
-
-### Microsoft Purview
-
-```python
-# Purview REST API でリネージを登録
-import requests
-
-def register_lineage_in_purview(
-    purview_account: str,
-    source_entity: str,
-    target_entity: str,
-    process_name: str,
-    token: str
-):
-    """Purview にリネージ情報を登録"""
-    url = f"https://{purview_account}.purview.azure.com/catalog/api/atlas/v2/entity"
-
-    lineage_entity = {
-        "entity": {
-            "typeName": "Process",
-            "attributes": {
-                "qualifiedName": process_name,
-                "name": process_name
-            },
-            "relationshipAttributes": {
-                "inputs": [{"typeName": "DataSet", "uniqueAttributes": {"qualifiedName": source_entity}}],
-                "outputs": [{"typeName": "DataSet", "uniqueAttributes": {"qualifiedName": target_entity}}]
-            }
-        }
-    }
-
-    response = requests.post(
-        url,
-        json=lineage_entity,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        timeout=30
-    )
-    response.raise_for_status()
-    return response.json()
-```
+| 製品 | 方法 |
+|------|------|
+| Databricks Unity Catalog | Spark SQL / DataFrame API の実行からテーブルリネージが自動収集される。テーブルとカラムに PII・レイヤーのタグを付ける |
+| Microsoft Purview | REST API（Atlas v2）で Process エンティティとして入力・出力を登録する。HTTP 呼び出しにはタイムアウト（30 秒）を設定する |
 
 ---
 
 ## 6. Mermaid 図でのリネージ可視化
 
-### テーブルレベルリネージ図
-
-```mermaid
-%%{init: {'theme': 'neutral', 'flowchart': {'rankSpacing': 20, 'nodeSpacing': 10}}}%%
-flowchart LR
-    subgraph Bronze["Bronze Layer"]
-        B1["raw_orders"]
-        B2["raw_products"]
-        B3["raw_customers"]
-    end
-
-    subgraph Silver["Silver Layer"]
-        S1["orders_cleaned"]
-        S2["products"]
-        S3["customers"]
-    end
-
-    subgraph Gold["Gold Layer"]
-        G1["daily_sales_summary"]
-        G2["customer_360"]
-    end
-
-    B1 --> S1
-    B2 --> S2
-    B3 --> S3
-    S1 --> G1
-    S2 --> G1
-    S1 --> G2
-    S3 --> G2
-```
-
-### カラムレベルリネージ図
-
-```mermaid
-%%{init: {'theme': 'neutral'}}%%
-flowchart LR
-    subgraph Source["bronze.raw_orders"]
-        A1["order_timestamp"]
-        A2["unit_price"]
-        A3["quantity"]
-        A4["customer_id"]
-    end
-
-    subgraph Target["silver.orders_cleaned"]
-        B1["order_date"]
-        B2["total_amount"]
-        B3["customer_id"]
-    end
-
-    A1 -->|"CAST AS DATE"| B1
-    A2 -->|"unit_price * quantity"| B2
-    A3 -->|"unit_price * quantity"| B2
-    A4 -->|"direct"| B3
-```
+- テーブルレベルのリネージ図は、Bronze / Silver / Gold をサブグラフにした `flowchart LR` で描く
+- カラムレベルのリネージ図は、ソースとターゲットのテーブルをサブグラフにし、矢印に変換式（`CAST AS DATE`、`direct` など）を書く
 
 ---
 
