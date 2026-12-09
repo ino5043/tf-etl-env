@@ -2,22 +2,13 @@
 
 ETL/ELT パイプラインの設計パターンに関するルール。データ取り込み方式の選択からパイプラインの合成まで、再現性と信頼性のある設計を行うための指針。
 
+実装例（Debezium + Kafka の CDC 消費、ハイウォーターマークによる増分抽出、スナップショット比較、マイクロバッチ、Chain / Fan-out / Fan-in の PySpark 実装）は `~/.claude/skills/etl-pipeline-patterns/examples.md` にある。取り込み処理やパイプラインを実装・レビューするときに読む。
+
 ---
 
 ## 1. ETL vs ELT の選択基準
 
-データ統合の基本アーキテクチャとして、ETL と ELT のどちらを採用するかはシステム構成と要件に応じて判断する。
-
-| 観点 | ETL | ELT |
-|------|-----|-----|
-| 変換タイミング | ロード前に中間層で変換 | ロード後にターゲット側で変換 |
-| 計算資源 | ETL サーバー（Spark, Airflow Worker） | DWH/Lakehouse の計算資源 |
-| 適合するデータ量 | 中規模（〜数TB） | 大規模（数TB〜PB） |
-| 変換の柔軟性 | Python/Spark で自由に記述 | SQL ベースが中心 |
-| レイテンシ | 変換処理分の遅延あり | 生データを即座にロード可能 |
-| データレイクとの親和性 | 中程度 | 高い（Bronze 層にそのまま格納） |
-| コスト | 中間サーバーの常時稼働コスト | DWH 課金（クエリ単位 or 容量単位） |
-| ガバナンス | 変換前データが残らない場合あり | 生データが保持されるため監査容易 |
+データ統合の基本アーキテクチャとして、ETL と ELT のどちらを採用するかはシステム構成と要件に応じて判断する。ETL はロード前に中間層（Spark 等）で変換し、中規模（〜数TB）に向く。ELT はロード後にターゲット側（DWH / Lakehouse）で変換し、大規模（数TB〜PB）に向き、生データが保持されるため監査が容易である。観点別の比較表は examples.md の 1 節にある。
 
 ### 選択の判断フロー
 
@@ -40,151 +31,19 @@ ETL/ELT パイプラインの設計パターンに関するルール。データ
 
 ソースシステムの変更分のみを効率的に取り込むための3つの主要パターン。
 
-### 2.1 ログベース CDC
+| パターン | 方式 | 必須事項 |
+|---------|------|---------|
+| ログベース CDC | DB のトランザクションログ（WAL, Binlog）から変更を検出する。最も信頼性が高い | 変更種別（`c` = create、`u` = update、`d` = delete）と変更時刻を `_cdc_operation`・`_cdc_timestamp` として保持する |
+| タイムスタンプベース CDC | `updated_at` カラムで前回以降の変更を検出する | 前回の最大タイムスタンプ（ハイウォーターマーク）より後のレコードを抽出する。初回は 1970-01-01 を起点にする。物理削除は検出できない（論理削除なら検出できる） |
+| スナップショット比較 CDC | 前回と今回のスナップショットを比較して差分を検出する | 主キーで照合し、INSERT（今回のみ）・DELETE（前回のみ）・UPDATE（比較カラムが異なる）に分け、それぞれの件数を記録する |
 
-データベースのトランザクションログ（WAL, Binlog）から変更を検出する。最も信頼性が高い。
-
-```python
-# Debezium + Kafka を使ったログベース CDC の消費例
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, from_json, schema_of_json
-
-spark = SparkSession.builder.appName("cdc-consumer").getOrCreate()
-
-# Kafka からの CDC イベントを読み取り
-cdc_stream = (
-    spark.readStream
-    .format("kafka")
-    .option("kafka.bootstrap.servers", "kafka:9092")
-    .option("subscribe", "dbserver1.inventory.orders")
-    .option("startingOffsets", "latest")
-    .load()
-)
-
-# CDC イベントのパース
-parsed = cdc_stream.select(
-    from_json(col("value").cast("string"), cdc_schema).alias("data")
-).select(
-    col("data.after.*"),
-    col("data.op").alias("_cdc_operation"),  # c=create, u=update, d=delete
-    col("data.ts_ms").alias("_cdc_timestamp")
-)
-```
-
-### 2.2 タイムスタンプベース CDC
-
-`updated_at` カラムを利用して前回以降の変更を検出する。実装が容易だが、物理削除を検出できない。
-
-```python
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, lit, max as spark_max
-from datetime import datetime
-
-def extract_incremental_by_timestamp(
-    spark: SparkSession,
-    source_table: str,
-    target_table: str,
-    timestamp_column: str = "updated_at"
-) -> None:
-    """タイムスタンプベースの増分抽出"""
-
-    # 前回の最大タイムスタンプを取得（ハイウォーターマーク）
-    try:
-        hwm_df = spark.read.table(target_table)
-        last_hwm = hwm_df.agg(
-            spark_max(col(timestamp_column))
-        ).collect()[0][0]
-    except Exception:
-        last_hwm = datetime(1970, 1, 1)
-
-    # ハイウォーターマーク以降のレコードを抽出
-    incremental_df = (
-        spark.read.table(source_table)
-        .filter(col(timestamp_column) > lit(last_hwm))
-    )
-
-    record_count = incremental_df.count()
-    print(f"Extracted {record_count} records since {last_hwm}")
-
-    return incremental_df
-```
-
-### 2.3 スナップショット比較 CDC
-
-前回スナップショットと今回スナップショットを比較して差分を検出する。すべての変更タイプを検出可能だが、計算コストが高い。
-
-```python
-from pyspark.sql import DataFrame
-from pyspark.sql.functions import col, lit, coalesce, when
-
-def detect_changes_by_snapshot(
-    current_df: DataFrame,
-    previous_df: DataFrame,
-    key_columns: list[str],
-    compare_columns: list[str]
-) -> dict[str, DataFrame]:
-    """スナップショット比較による変更検出"""
-
-    join_condition = [
-        current_df[k] == previous_df[k] for k in key_columns
-    ]
-
-    # INSERT: 今回にあって前回にない
-    inserts = current_df.join(
-        previous_df, join_condition, "left_anti"
-    )
-
-    # DELETE: 前回にあって今回にない
-    deletes = previous_df.join(
-        current_df, join_condition, "left_anti"
-    )
-
-    # UPDATE: 両方にあるがカラム値が異なる
-    matched = current_df.alias("curr").join(
-        previous_df.alias("prev"), join_condition, "inner"
-    )
-
-    change_condition = None
-    for c in compare_columns:
-        cond = col(f"curr.{c}") != col(f"prev.{c}")
-        change_condition = cond if change_condition is None else (change_condition | cond)
-
-    updates = matched.filter(change_condition).select("curr.*")
-
-    return {
-        "inserts": inserts,
-        "updates": updates,
-        "deletes": deletes,
-        "stats": {
-            "insert_count": inserts.count(),
-            "update_count": updates.count(),
-            "delete_count": deletes.count(),
-        }
-    }
-```
-
-### CDC パターン比較
-
-| 観点 | ログベース | タイムスタンプ | スナップショット比較 |
-|------|-----------|--------------|-------------------|
-| 削除の検出 | 可能 | 不可（論理削除なら可） | 可能 |
-| ソースへの影響 | 低い（ログ読み取り） | 低い | 高い（フルスキャン） |
-| 実装難易度 | 高い（Debezium 等が必要） | 低い | 中程度 |
-| 遅延 | ほぼリアルタイム | バッチ間隔に依存 | バッチ間隔に依存 |
-| 正確性 | 最高（全変更を捕捉） | 中程度 | 高い |
-| 前提条件 | DB のログアクセス権 | updated_at カラム | 前回スナップショット保持 |
+選定時は前提条件を確認する。ログベースは DB のログアクセス権（Debezium 等）、タイムスタンプは `updated_at` カラム、スナップショット比較は前回スナップショットの保持とソースのフルスキャンが必要になる。観点別の比較表は examples.md の 2 節にある。
 
 ---
 
 ## 3. 増分ロード vs フルロード
 
-| 観点 | 増分ロード | フルロード |
-|------|----------|----------|
-| データ転送量 | 少ない（差分のみ） | 多い（全量） |
-| 処理時間 | 短い | 長い |
-| 実装の複雑性 | 高い（状態管理が必要） | 低い |
-| データ整合性 | 実装に依存 | 常に整合 |
-| 障害復旧 | ハイウォーターマーク管理 | 再実行で完全復旧 |
+増分ロードは転送量・処理時間が少ないが、状態（ハイウォーターマーク）の管理が必要になる。フルロードは常に整合し、再実行で完全に復旧できる。
 
 ### 判断基準
 
@@ -207,93 +66,19 @@ def detect_changes_by_snapshot(
 
 ストリーミングとバッチの中間。短い間隔（1〜15分）でバッチ処理を繰り返す。
 
-```python
-from pyspark.sql import SparkSession
-
-spark = SparkSession.builder.appName("micro-batch").getOrCreate()
-
-# Structured Streaming をマイクロバッチモードで実行
-query = (
-    spark.readStream
-    .format("delta")
-    .table("bronze.raw_events")
-    .writeStream
-    .format("delta")
-    .outputMode("append")
-    .trigger(processingTime="5 minutes")  # 5分間隔のマイクロバッチ
-    .option("checkpointLocation", "/checkpoints/events_silver")
-    .toTable("silver.processed_events")
-)
-
-query.awaitTermination()
-```
+- Structured Streaming の `trigger(processingTime=...)` で間隔を指定する
+- `checkpointLocation` を必ず指定する
 
 ---
 
 ## 5. パイプライン合成パターン
 
-### 5.1 Chain（直列）
-
-```python
-def pipeline_chain(spark, source_table: str, target_table: str):
-    """直列パイプライン: Extract → Transform → Load"""
-    raw_df = extract(spark, source_table)
-    cleaned_df = cleanse(raw_df)
-    enriched_df = enrich(cleaned_df)
-    load(enriched_df, target_table)
-```
-
-### 5.2 Fan-out（分岐）
-
-1つのソースから複数のターゲットへ分配する。
-
-```python
-def pipeline_fan_out(spark, source_table: str):
-    """Fan-out: 1つのソースを複数ターゲットに分配"""
-    raw_df = extract(spark, source_table).cache()
-
-    # 同じソースから異なるターゲットへ
-    summary_df = aggregate_daily(raw_df)
-    load(summary_df, "gold.daily_summary")
-
-    anomaly_df = detect_anomalies(raw_df)
-    load(anomaly_df, "gold.anomaly_alerts")
-
-    archive_df = add_metadata(raw_df)
-    load(archive_df, "silver.archived_events")
-
-    raw_df.unpersist()
-```
-
-### 5.3 Fan-in（統合）
-
-複数のソースを統合して1つのターゲットへ書き込む。
-
-```python
-def pipeline_fan_in(spark, target_table: str):
-    """Fan-in: 複数ソースを統合して1つのターゲットへ"""
-    orders_df = extract(spark, "source.orders")
-    customers_df = extract(spark, "source.customers")
-    products_df = extract(spark, "source.products")
-
-    # 統合
-    enriched_orders = (
-        orders_df
-        .join(customers_df, "customer_id", "left")
-        .join(products_df, "product_id", "left")
-    )
-
-    load(enriched_orders, target_table)
-```
-
-### パイプライン合成パターンの選択基準
-
-| パターン | ユースケース | 注意点 |
-|---------|------------|--------|
-| Chain | 単純な段階的処理 | 途中失敗時の再開を考慮 |
-| Fan-out | 1ソースから複数集計 | ソースの `.cache()` を忘れない |
-| Fan-in | マスタ結合、統合テーブル | 結合キーの整合性を検証 |
-| Diamond | Fan-out + Fan-in の組み合わせ | データの重複カウントに注意 |
+| パターン | 構成 | ユースケース | 注意点 |
+|---------|------|------------|--------|
+| Chain | Extract → Transform → Load の直列 | 単純な段階的処理 | 途中失敗時の再開を考慮 |
+| Fan-out | 1つのソースから複数のターゲットへ分配 | 1ソースから複数集計 | ソースの `.cache()` を忘れない。終了後に `unpersist()` する |
+| Fan-in | 複数のソースを統合して1つのターゲットへ | マスタ結合、統合テーブル | 結合キーの整合性を検証 |
+| Diamond | Fan-out + Fan-in の組み合わせ | — | データの重複カウントに注意 |
 
 ---
 

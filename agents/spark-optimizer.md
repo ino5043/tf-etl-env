@@ -701,3 +701,4 @@ def compare_performance(before_metrics: dict, after_metrics: dict) -> dict:
 - `rules/spark-best-practices.md`
 - `~/.claude/rules/performance.md`
 - `~/.claude/rules/observability.md`
+- `~/.claude/skills/etl-partitioning/examples.md`（パーティション数の計算、AQE、Small File 対策、Z-order / Liquid Clustering のコード例）

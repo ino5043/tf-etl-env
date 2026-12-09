@@ -134,3 +134,4 @@ python -m pytest tests/test_transform.py -v -k "test_null_handling"
 - テスト用 SparkSession は `local[2]` で十分（本番設定をテストに持ち込まない）
 - テストデータは Faker で生成し、固定シードで再現性を確保する
 - カバレッジ 80% 未満ではマージを許可しない
+- フィクスチャ、比較ヘルパー、各レベルのテストのコード例は `~/.claude/skills/etl-testing-patterns/examples.md` にある

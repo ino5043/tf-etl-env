@@ -393,3 +393,6 @@ df.write \
 - `~/.claude/rules/reliability.md`
 - `~/.claude/rules/observability.md`
 - `~/.claude/rules/tradeoffs.md`
+- `~/.claude/skills/etl-pipeline-patterns/examples.md`（CDC、増分ロード、マイクロバッチ、パイプライン合成のコード例）
+- `~/.claude/skills/etl-medallion/examples.md`（Bronze / Silver / Gold の実装例）
+- `~/.claude/skills/etl-idempotency/examples.md`（パーティション上書き、MERGE、チェックポイントのコード例）

@@ -527,3 +527,4 @@ Info / Warning / Critical / SLA Breach の段階的な閾値を設定する。
 - `rules/sla-definitions.md`
 - `~/.claude/rules/observability.md`
 - `~/.claude/rules/reliability.md`
+- `~/.claude/skills/etl-sla-management/examples.md`（SLA メトリクスの収集、アラート、ランブック、SLA レポートのコード例）

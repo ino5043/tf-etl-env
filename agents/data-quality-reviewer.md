@@ -574,3 +574,5 @@ Warning / Critical の閾値を、ビジネス要件に基づいて設定する�
 - `~/.claude/rules/error-handling.md`
 - `~/.claude/rules/observability.md`
 - `~/.claude/rules/test-evidence.md`
+- `~/.claude/skills/etl-data-quality/examples.md`（6 次元の検証関数、Great Expectations のスイート、品質スコアのコード例）
+- `~/.claude/skills/etl-medallion/examples.md`（レイヤー別の品質検証とテストのコード例）

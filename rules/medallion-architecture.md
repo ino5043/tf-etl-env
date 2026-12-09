@@ -2,6 +2,8 @@
 
 Lakehouse における3層データアーキテクチャのルール。各レイヤーの責務、品質基準、命名規約、テスト戦略を定義する。
 
+実装例（Bronze の取り込み、Silver の変換、Gold の集計と ML Feature Store の PySpark / SQL 実装、レイヤー間のデータフロー図、レイヤー別のテストコード）は `~/.claude/skills/etl-medallion/examples.md` にある。各レイヤーの処理を実装・レビューするときに読む。
+
 ---
 
 ## 1. 各レイヤーの責務と品質基準
@@ -27,54 +29,6 @@ Lakehouse における3層データアーキテクチャのルール。各レイ
 - メタデータ（取り込み日時、ソース名、バッチID）を付与する
 - Append Only でデータを追記する
 
-### 実装パターン
-
-```python
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, lit, current_timestamp, input_file_name
-
-def ingest_to_bronze(
-    spark: SparkSession,
-    source_path: str,
-    target_table: str,
-    source_name: str,
-    batch_id: str,
-    file_format: str = "csv"
-):
-    """Bronze レイヤーへの生データ取り込み"""
-    # ソースデータの読み取り（スキーマ推論）
-    raw_df = (
-        spark.read
-        .format(file_format)
-        .option("header", "true")
-        .option("inferSchema", "true")
-        .load(source_path)
-    )
-
-    # メタデータカラムの付与
-    bronze_df = (
-        raw_df
-        .withColumn("_ingestion_timestamp", current_timestamp())
-        .withColumn("_source_name", lit(source_name))
-        .withColumn("_batch_id", lit(batch_id))
-        .withColumn("_source_file", input_file_name())
-    )
-
-    # Append で書き込み
-    bronze_df.write \
-        .format("delta") \
-        .mode("append") \
-        .partitionBy("_batch_id") \
-        .saveAsTable(target_table)
-
-    record_count = bronze_df.count()
-    return {
-        "table": target_table,
-        "record_count": record_count,
-        "batch_id": batch_id
-    }
-```
-
 ### Bronze のルール
 
 ```
@@ -83,6 +37,9 @@ def ingest_to_bronze(
 3. メタデータを付与する: _ingestion_timestamp, _source_name, _batch_id
 4. スキーマは緩やかに: mergeSchema=true で新カラムを自動追加
 ```
+
+- ソースファイルのパスを `_source_file` に記録する
+- `_batch_id` でパーティションを切る
 
 ---
 
@@ -97,74 +54,6 @@ def ingest_to_bronze(
 - SCD の適用（ディメンションテーブル）
 - データ品質検証
 
-### 実装パターン
-
-```python
-from pyspark.sql import SparkSession, DataFrame
-from pyspark.sql.functions import col, trim, upper, to_date, when, row_number
-from pyspark.sql.window import Window
-
-def transform_to_silver(
-    spark: SparkSession,
-    bronze_table: str,
-    silver_table: str,
-    process_date: str
-):
-    """Bronze → Silver の変換処理"""
-    # Bronze からの読み取り
-    raw_df = (
-        spark.read.table(bronze_table)
-        .filter(col("_batch_id") == process_date)
-    )
-
-    # Step 1: 型変換
-    typed_df = (
-        raw_df
-        .withColumn("order_date", to_date(col("order_date_str"), "yyyy-MM-dd"))
-        .withColumn("quantity", col("quantity").cast("integer"))
-        .withColumn("unit_price", col("unit_price").cast("decimal(10,2)"))
-    )
-
-    # Step 2: NULL 処理
-    cleaned_df = typed_df.filter(
-        col("order_id").isNotNull() &
-        col("customer_id").isNotNull()
-    )
-
-    # Step 3: 重複排除（最新レコードを残す）
-    window = Window.partitionBy("order_id").orderBy(col("_ingestion_timestamp").desc())
-    deduped_df = (
-        cleaned_df
-        .withColumn("_row_num", row_number().over(window))
-        .filter(col("_row_num") == 1)
-        .drop("_row_num")
-    )
-
-    # Step 4: 標準化
-    standardized_df = (
-        deduped_df
-        .withColumn("customer_name", trim(col("customer_name")))
-        .withColumn("status", upper(trim(col("status"))))
-        .withColumn("total_amount", col("unit_price") * col("quantity"))
-    )
-
-    # Step 5: 品質検証
-    quality_result = validate_quality(standardized_df)
-    if quality_result["score"] < 0.80:
-        raise DataQualityError(
-            f"Quality score {quality_result['score']} below threshold 0.80"
-        )
-
-    # Step 6: Silver テーブルへの書き込み（冪等）
-    standardized_df.write \
-        .format("delta") \
-        .mode("overwrite") \
-        .option("replaceWhere", f"process_date = '{process_date}'") \
-        .saveAsTable(silver_table)
-
-    return quality_result
-```
-
 ### Silver のルール
 
 ```
@@ -174,6 +63,10 @@ def transform_to_silver(
 4. 命名を統一する: snake_case, ビジネス用語を使用
 5. 品質スコアが閾値未満なら処理を停止する
 ```
+
+- 重複排除では、主キーごとに `_ingestion_timestamp` が最新のレコードを残す
+- 品質スコアの閾値は 0.80。下回ったら例外を送出して書き込まない
+- 書き込みは `process_date` を条件にした `replaceWhere` で冪等にする
 
 ---
 
@@ -186,132 +79,17 @@ def transform_to_silver(
 - ダッシュボード用の事前集計
 - ML Feature Store 用の特徴量テーブル
 
-### 実装パターン
-
-```python
-def build_gold_daily_sales(
-    spark: SparkSession,
-    process_date: str
-):
-    """Gold: 日次売上サマリーの構築"""
-    daily_sales = spark.sql(f"""
-        SELECT
-            o.order_date,
-            p.category AS product_category,
-            c.region AS customer_region,
-            COUNT(DISTINCT o.order_id) AS order_count,
-            COUNT(DISTINCT o.customer_id) AS unique_customers,
-            SUM(o.total_amount) AS total_revenue,
-            AVG(o.total_amount) AS avg_order_value,
-            SUM(o.quantity) AS total_units_sold
-        FROM silver.orders o
-        JOIN silver.products p ON o.product_id = p.product_id
-        JOIN silver.customers c ON o.customer_id = c.customer_id
-        WHERE o.process_date = '{process_date}'
-        GROUP BY o.order_date, p.category, c.region
-    """)
-
-    daily_sales.write \
-        .format("delta") \
-        .mode("overwrite") \
-        .option("replaceWhere", f"order_date = '{process_date}'") \
-        .saveAsTable("gold.daily_sales_summary")
-```
-
-### ML Feature Store パターン
-
-```python
-def build_customer_features(spark: SparkSession):
-    """Gold: 顧客特徴量テーブルの構築"""
-    features = spark.sql("""
-        SELECT
-            c.customer_id,
-            -- 基本属性
-            c.region,
-            c.customer_segment,
-            -- 購買行動特徴量
-            COUNT(o.order_id) AS total_orders,
-            SUM(o.total_amount) AS lifetime_value,
-            AVG(o.total_amount) AS avg_order_value,
-            DATEDIFF(current_date(), MAX(o.order_date)) AS days_since_last_order,
-            DATEDIFF(current_date(), MIN(o.order_date)) AS customer_age_days,
-            COUNT(DISTINCT p.category) AS distinct_categories,
-            -- 計算特徴量
-            CASE
-                WHEN DATEDIFF(current_date(), MAX(o.order_date)) <= 30 THEN 'ACTIVE'
-                WHEN DATEDIFF(current_date(), MAX(o.order_date)) <= 90 THEN 'AT_RISK'
-                ELSE 'CHURNED'
-            END AS activity_status
-        FROM silver.customers c
-        LEFT JOIN silver.orders o ON c.customer_id = o.customer_id
-        LEFT JOIN silver.products p ON o.product_id = p.product_id
-        GROUP BY c.customer_id, c.region, c.customer_segment
-    """)
-
-    features.write \
-        .format("delta") \
-        .mode("overwrite") \
-        .saveAsTable("gold.customer_features")
-```
+日次の集計テーブルは、対象日を条件にした `replaceWhere` で上書きする。
 
 ---
 
 ## 5. レイヤー間のデータフロー
 
-```mermaid
-%%{init: {'theme': 'neutral', 'flowchart': {'rankSpacing': 20, 'nodeSpacing': 10}}}%%
-flowchart TB
-    subgraph Sources["Data Sources"]
-        S1["CSV/JSON Files"]
-        S2["Database (CDC)"]
-        S3["API / Streaming"]
-    end
-
-    subgraph Bronze["Bronze Layer"]
-        B1["raw_orders<br/>(Append Only)"]
-        B2["raw_products<br/>(Append Only)"]
-        B3["raw_customers<br/>(Append Only)"]
-    end
-
-    subgraph Silver["Silver Layer"]
-        SV1["orders_cleaned<br/>(MERGE/Overwrite)"]
-        SV2["products<br/>(SCD Type 2)"]
-        SV3["customers<br/>(SCD Type 2)"]
-    end
-
-    subgraph Gold["Gold Layer"]
-        G1["daily_sales_summary"]
-        G2["customer_features"]
-        G3["product_performance"]
-    end
-
-    subgraph Consumers["Consumers"]
-        C1["Dashboard"]
-        C2["ML Model"]
-        C3["Report"]
-    end
-
-    S1 --> B1
-    S2 --> B2
-    S3 --> B3
-
-    B1 -->|"型変換, dedup, 品質検証"| SV1
-    B2 -->|"型変換, SCD Type 2"| SV2
-    B3 -->|"型変換, SCD Type 2"| SV3
-
-    SV1 --> G1
-    SV2 --> G1
-    SV3 --> G1
-    SV1 --> G2
-    SV3 --> G2
-    SV1 --> G3
-    SV2 --> G3
-
-    G1 --> C1
-    G1 --> C3
-    G2 --> C2
-    G3 --> C1
-```
+| 経路 | 処理 |
+|------|------|
+| Sources（CSV/JSON、DB の CDC、API / Streaming）→ Bronze | Append Only で取り込む |
+| Bronze → Silver | 型変換、重複排除、品質検証。ディメンションは SCD Type 2 |
+| Silver → Gold | 結合・集計して、Dashboard・ML Model・Report に提供する |
 
 ---
 
@@ -366,41 +144,9 @@ flowchart TB
 | リネージテスト | ソース→Bronze の件数一致 | Bronze→Silver の追跡 | Silver→Gold の整合性 |
 | パフォーマンステスト | 取り込み速度 | 変換の所要時間 | クエリレイテンシ |
 
-```python
-# Bronze テスト: 件数の一致
-def test_bronze_record_count(spark, source_path, bronze_table, batch_id):
-    source_count = spark.read.csv(source_path, header=True).count()
-    bronze_count = (
-        spark.read.table(bronze_table)
-        .filter(col("_batch_id") == batch_id)
-        .count()
-    )
-    assert source_count == bronze_count, (
-        f"Record count mismatch: source={source_count}, bronze={bronze_count}"
-    )
-
-# Silver テスト: 品質スコア
-def test_silver_quality(spark, silver_table, process_date):
-    df = spark.read.table(silver_table).filter(col("process_date") == process_date)
-    null_rate = df.filter(col("order_id").isNull()).count() / df.count()
-    assert null_rate == 0, f"order_id has {null_rate*100}% NULLs"
-
-# Gold テスト: 集計の整合性
-def test_gold_aggregation(spark, process_date):
-    silver_total = spark.sql(f"""
-        SELECT SUM(total_amount) FROM silver.orders
-        WHERE process_date = '{process_date}'
-    """).collect()[0][0]
-
-    gold_total = spark.sql(f"""
-        SELECT SUM(total_revenue) FROM gold.daily_sales_summary
-        WHERE order_date = '{process_date}'
-    """).collect()[0][0]
-
-    assert abs(silver_total - gold_total) < 0.01, (
-        f"Aggregation mismatch: silver={silver_total}, gold={gold_total}"
-    )
-```
+- Bronze: ソースとバッチ ID ごとの件数が完全に一致すること
+- Silver: 主キー（例: `order_id`）の NULL 率が 0 であること
+- Gold: Silver の合計と Gold の集計値の差が 0.01 未満であること
 
 ---
 

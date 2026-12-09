@@ -181,7 +181,7 @@ flowchart TB
 | 3 | 品質ゲートで不合格レコードを削除せず Dead Letter に分離する | `04_quality/quality-design.md` |
 | 4 | 取り込み（ETL）と提供（BI）のワークスペースを分ける | 権限分離と容量負荷の分離（7 章） |
 | 5 | 移行期間中もオンプレ側を正とし、突合で一致を確認してから切り替える | 5 章 |
-| 6 | 処理日はパラメータで注入し、現在時刻に依存しない | `rules/idempotency-patterns.md` 7.3 |
+| 6 | 処理日はパラメータで注入し、現在時刻に依存しない | `rules/idempotency-patterns.md` 2 |
 
 ---
 
@@ -207,7 +207,7 @@ flowchart TB
 | 工場のファイルサーバーに日次 CSV が出力される（本デモ） | ゲートウェイ + パイプライン Copy → Bronze | 既存の出力をそのまま使え、再実行が容易 |
 | CSV が既に Azure Blob / ADLS Gen2 に転送されている | Shortcuts（またはパイプライン Copy） | 二重保存を避ける。Bronze のパーティション管理が必要ならコピー |
 | 生産管理 DB を分析用にほぼリアルタイムで見たい | Mirroring（対応ソースの場合） | 差分抽出ロジックの自作が不要 |
-| Mirroring 非対応の DB で差分抽出したい | パイプライン Copy + 更新日時による増分（ハイウォーターマーク） | `rules/pipeline-patterns.md` 2.2。物理削除は検出不可のため定期フルリフレッシュを併用 |
+| Mirroring 非対応の DB で差分抽出したい | パイプライン Copy + 更新日時による増分（ハイウォーターマーク） | `rules/pipeline-patterns.md` 2。物理削除は検出不可のため定期フルリフレッシュを併用 |
 | Excel 管理のマスタを業務部門が保守している | Dataflow Gen2 | 業務部門でも保守できる |
 | 設備センサーを秒単位で監視したい | Eventstream → Eventhouse（KQL）、集計結果を Lakehouse へ | バッチ系と経路を分け、ダッシュボードの鮮度要件を満たす |
 | 大容量の初期ロード（過去数年分） | パイプライン Copy を期間分割して並列実行。回線が細い場合はオフライン転送も検討 | 業務時間帯の帯域を圧迫しない |
@@ -272,7 +272,7 @@ flowchart LR
 | 2 | 数量合計 | 生産日 × ライン | 0 | `SUM(actual_quantity)`、`SUM(defect_quantity)`、`SUM(planned_quantity)` |
 | 3 | KPI 値 | 生産日 × ライン | 丸め誤差のみ（例: 0.0001） | 不良率・達成率・歩留まり率 |
 | 4 | キー集合 | 生産日 | 差集合 0 | 主キー（`production_date + line_id + product_code + shift`）の左右反結合 |
-| 5 | 行ハッシュ | 生産日 | 不一致 0 | 業務列を連結した SHA-256 を左右で比較（`rules/idempotency-patterns.md` 4） |
+| 5 | 行ハッシュ | 生産日 | 不一致 0 | 業務列を連結した SHA-256 を左右で比較（`rules/idempotency-patterns.md` 1 の冪等キー） |
 | 6 | Dead Letter 件数 | 生産日 | 旧系の手補正件数と説明可能であること | 旧系で手作業補正していた件数と照合 |
 
 ```sql

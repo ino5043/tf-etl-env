@@ -2,37 +2,16 @@
 
 データパイプラインにおけるスキーマ変更を安全に管理するためのルール。前方互換・後方互換の考え方から SCD の使い分け、Lakehouse でのスキーマ進化まで網羅する。
 
+実装例（段階的廃止の SQL、SCD Type 1 / 2 / 3 の MERGE と PySpark 実装、Delta Lake の `mergeSchema` / `overwriteSchema`、Iceberg の ALTER、マイグレーション手順のテンプレート、タイムトラベルによるロールバック）は `~/.claude/skills/etl-schema-evolution/examples.md` にある。スキーマ変更やディメンションテーブルを実装・レビューするときに読む。
+
 ---
 
 ## 1. 互換性の分類
 
-### 前方互換 (Forward Compatibility)
-
-新しいスキーマで書かれたデータを、古いリーダーが読める。
-
-```
-Writer: v2 (新スキーマ) → Data → Reader: v1 (旧スキーマ)
-```
-
-**許可される変更:**
-- 新フィールドの追加（古いリーダーは無視する）
-- デフォルト値付きフィールドの追加
-
-**禁止される変更:**
-- 既存フィールドの削除
-- 既存フィールドの型変更
-
-### 後方互換 (Backward Compatibility)
-
-古いスキーマで書かれたデータを、新しいリーダーが読める。
-
-```
-Writer: v1 (旧スキーマ) → Data → Reader: v2 (新スキーマ)
-```
-
-**許可される変更:**
-- 新フィールドの追加（デフォルト値必須）
-- オプショナルフィールドの削除
+| 互換性 | 意味 | 許可される変更 | 禁止される変更 |
+|--------|------|--------------|--------------|
+| 前方互換 (Forward) | 新しいスキーマ（v2）で書かれたデータを、古いリーダー（v1）が読める | 新フィールドの追加（古いリーダーは無視する）、デフォルト値付きフィールドの追加 | 既存フィールドの削除、既存フィールドの型変更 |
+| 後方互換 (Backward) | 古いスキーマ（v1）で書かれたデータを、新しいリーダー（v2）が読める | 新フィールドの追加（デフォルト値必須）、オプショナルフィールドの削除 | — |
 
 ### 互換性マトリクス
 
@@ -52,8 +31,6 @@ Writer: v1 (旧スキーマ) → Data → Reader: v2 (新スキーマ)
 
 ## 2. 破壊的変更の分類と対処法
 
-### 破壊的変更の種類
-
 | 変更 | リスクレベル | 対処法 |
 |------|------------|--------|
 | カラムの削除 | 高 | 段階的廃止（deprecation period） |
@@ -65,38 +42,11 @@ Writer: v1 (旧スキーマ) → Data → Reader: v2 (新スキーマ)
 
 ### 段階的廃止の手順
 
-```python
-# Phase 1: 新カラムを追加（旧カラムは維持）
-def phase1_add_new_column(spark):
-    spark.sql("""
-        ALTER TABLE silver.customers
-        ADD COLUMN full_name STRING
-        COMMENT 'Replaces first_name + last_name. Migration in progress.'
-    """)
-
-    # 既存データのバックフィル
-    spark.sql("""
-        UPDATE silver.customers
-        SET full_name = concat(first_name, ' ', last_name)
-        WHERE full_name IS NULL
-    """)
-
-# Phase 2: パイプラインを新カラムに移行
-# - すべての Writer が full_name を書き込む
-# - すべての Reader が full_name を読み取る
-# - 移行期間: 最低2週間
-
-# Phase 3: 旧カラムを削除
-def phase3_drop_old_columns(spark):
-    spark.sql("""
-        ALTER TABLE silver.customers
-        DROP COLUMN first_name
-    """)
-    spark.sql("""
-        ALTER TABLE silver.customers
-        DROP COLUMN last_name
-    """)
-```
+| フェーズ | 内容 |
+|---------|------|
+| Phase 1 | 新カラムを追加し（旧カラムは維持）、置き換え対象であることをカラムコメントに書く。既存データをバックフィルする |
+| Phase 2 | すべての Writer が新カラムに書き込み、すべての Reader が新カラムを読むよう移行する。移行期間は最低 2 週間 |
+| Phase 3 | 旧カラムを削除する |
 
 ---
 
@@ -104,155 +54,21 @@ def phase3_drop_old_columns(spark):
 
 ディメンションテーブルの変更履歴をどのように管理するかの戦略。
 
-### SCD Type 比較
+| Type | 方式 | ユースケース | サロゲートキー |
+|------|------|------------|--------------|
+| Type 1 | 上書き（変更前の値は失われる） | 最新値のみ必要 | 不要 |
+| Type 2 | 履歴行を追加（行数が増加） | 時点復元が必要 | 必須 |
+| Type 3 | 新旧カラム併記（直前の値のみ保持） | 前回値との比較 | 不要 |
 
-| 観点 | Type 1 | Type 2 | Type 3 |
-|------|--------|--------|--------|
-| 方式 | 上書き | 履歴行を追加 | 新旧カラム併記 |
-| 変更前の値 | 失われる | 保持される | 直前の値のみ保持 |
-| ストレージ消費 | 最小 | 大（行数が増加） | 中（カラム追加） |
-| クエリ性能 | 最速 | 範囲フィルタが必要 | 速い |
-| 実装複雑度 | 低い | 高い | 中程度 |
-| ユースケース | 最新値のみ必要 | 時点復元が必要 | 前回値との比較 |
-| Fact テーブルとの整合 | サロゲートキー不要 | サロゲートキー必須 | サロゲートキー不要 |
-
-### SCD Type 1: 上書き
-
-```sql
--- SCD Type 1: 最新値で上書き
-MERGE INTO dim_customer AS target
-USING staging_customer AS source
-ON target.customer_id = source.customer_id
-WHEN MATCHED THEN UPDATE SET
-    target.customer_name = source.customer_name,
-    target.email = source.email,
-    target.address = source.address,
-    target.updated_at = current_timestamp()
-WHEN NOT MATCHED THEN INSERT (
-    customer_id, customer_name, email, address, created_at, updated_at
-) VALUES (
-    source.customer_id, source.customer_name, source.email,
-    source.address, current_timestamp(), current_timestamp()
-);
-```
-
-### SCD Type 2: 履歴行追加
-
-```python
-from pyspark.sql.functions import col, lit, current_timestamp, when
-from delta.tables import DeltaTable
-
-def apply_scd_type2(
-    spark,
-    target_table: str,
-    source_df,
-    key_column: str,
-    tracked_columns: list[str]
-):
-    """SCD Type 2 の適用: 変更があった行を期限切れにし、新しい行を追加"""
-    target = DeltaTable.forName(spark, target_table)
-
-    # 変更検出条件
-    change_condition = " OR ".join([
-        f"target.{c} <> source.{c}" for c in tracked_columns
-    ])
-
-    # Step 1: 変更があった既存行を期限切れにする
-    target.alias("target").merge(
-        source_df.alias("source"),
-        f"target.{key_column} = source.{key_column} AND target.is_current = true"
-    ).whenMatchedUpdate(
-        condition=change_condition,
-        set={
-            "is_current": lit(False),
-            "effective_end_date": current_timestamp(),
-            "updated_at": current_timestamp()
-        }
-    ).execute()
-
-    # Step 2: 新規レコードと変更レコードを INSERT
-    # 既に存在しない or 変更があったレコードを特定
-    existing = spark.read.table(target_table).filter(col("is_current") == True)
-    new_records = source_df.join(
-        existing.select(key_column, *tracked_columns),
-        key_column,
-        "left_anti"
-    )
-
-    changed_records = (
-        source_df.alias("s").join(
-            existing.alias("e"),
-            f"s.{key_column} = e.{key_column}"
-        ).filter(change_condition.replace("target", "e").replace("source", "s"))
-        .select("s.*")
-    )
-
-    inserts = new_records.union(changed_records).withColumn(
-        "is_current", lit(True)
-    ).withColumn(
-        "effective_start_date", current_timestamp()
-    ).withColumn(
-        "effective_end_date", lit(None).cast("timestamp")
-    ).withColumn(
-        "surrogate_key", monotonically_increasing_id()
-    )
-
-    inserts.write.mode("append").saveAsTable(target_table)
-```
-
-### SCD Type 3: 新旧カラム併記
-
-```sql
--- SCD Type 3: 前回値と現在値を並べて保持
-MERGE INTO dim_customer AS target
-USING staging_customer AS source
-ON target.customer_id = source.customer_id
-WHEN MATCHED AND target.current_address <> source.address THEN UPDATE SET
-    target.previous_address = target.current_address,
-    target.current_address = source.address,
-    target.address_changed_date = current_timestamp(),
-    target.updated_at = current_timestamp()
-WHEN NOT MATCHED THEN INSERT (
-    customer_id, customer_name,
-    current_address, previous_address, address_changed_date,
-    created_at, updated_at
-) VALUES (
-    source.customer_id, source.customer_name,
-    source.address, NULL, NULL,
-    current_timestamp(), current_timestamp()
-);
-```
+| Type | 必須事項 |
+|------|---------|
+| Type 1 | MERGE で最新値に上書きし、`updated_at` を更新する。新規は `created_at` と `updated_at` を設定して INSERT |
+| Type 2 | 追跡カラムに変更があった現行行（`is_current = true`）を、`is_current = false`・`effective_end_date` = 現在時刻にして期限切れにする。新規・変更レコードを `is_current = true`、`effective_start_date` = 現在時刻、`effective_end_date` = NULL、サロゲートキー付きで追加する |
+| Type 3 | 値が変わったとき、現在値を `previous_*` に移し、新しい値を `current_*` に、変更日時を `*_changed_date` に記録する |
 
 ---
 
 ## 4. Delta Lake でのスキーマ進化
-
-### 自動スキーマ進化
-
-```python
-# 新しいカラムを含むデータを自動的にマージ
-df_with_new_column = df.withColumn("loyalty_tier", lit("SILVER"))
-
-# mergeSchema オプションで自動進化
-df_with_new_column.write \
-    .format("delta") \
-    .option("mergeSchema", "true") \
-    .mode("append") \
-    .saveAsTable("silver.customers")
-```
-
-### スキーマ上書き
-
-```python
-# スキーマを完全に置き換える（破壊的変更）
-df_new_schema.write \
-    .format("delta") \
-    .option("overwriteSchema", "true") \
-    .mode("overwrite") \
-    .saveAsTable("silver.customers")
-```
-
-### Delta Lake スキーマ進化の使い分け
 
 | オプション | 用途 | リスク |
 |-----------|------|--------|
@@ -264,70 +80,23 @@ df_new_schema.write \
 
 ## 5. Apache Iceberg でのスキーマ進化
 
-```sql
--- Iceberg: カラム追加
-ALTER TABLE catalog.db.orders ADD COLUMN priority STRING;
-
--- Iceberg: カラムのリネーム（メタデータのみ、データ移動なし）
-ALTER TABLE catalog.db.orders RENAME COLUMN priority TO order_priority;
-
--- Iceberg: 型の拡大
-ALTER TABLE catalog.db.orders ALTER COLUMN quantity TYPE BIGINT;
-
--- Iceberg: カラム順序の変更
-ALTER TABLE catalog.db.orders ALTER COLUMN order_priority AFTER status;
-```
+Iceberg は `ALTER TABLE` で、カラム追加、リネーム（メタデータのみ、データ移動なし）、型の拡大、カラム順序の変更ができる。
 
 ---
 
 ## 6. マイグレーション手順テンプレート
 
-### スキーマ変更のステップ
+スキーマ変更ごとにチケットを作り、次の項目を書く。
 
-```markdown
-## スキーマ変更チケット: [TICKET-ID]
+| 項目 | 内容 |
+|------|------|
+| 変更内容 | テーブル、変更種別（カラム追加 / 削除 / 型変更 / リネーム）、詳細 |
+| 互換性評価 | 前方互換か、後方互換か、破壊的変更か |
+| 影響範囲 | 下流テーブル、下流パイプライン、下流ダッシュボード |
+| マイグレーション手順 | テスト環境で適用 → 下流パイプラインの互換性テスト → 本番に適用 → 既存データのバックフィル（必要な場合）→ 下流パイプラインのデプロイ → データ品質チェック → 廃止カラムの段階的削除のスケジュール設定 |
+| ロールバック手順 | タイムトラベルで変更前のバージョンに戻す → 下流パイプラインを前バージョンにロールバック |
 
-### 変更内容
-- テーブル: `silver.orders`
-- 変更種別: カラム追加 / カラム削除 / 型変更 / リネーム
-- 詳細: `shipping_method` カラム (STRING) を追加
-
-### 互換性評価
-- [ ] 前方互換: 旧リーダーが新データを読めるか → YES/NO
-- [ ] 後方互換: 新リーダーが旧データを読めるか → YES/NO
-- [ ] 破壊的変更か → YES/NO
-
-### 影響範囲
-- 下流テーブル: `gold.order_summary`, `gold.shipping_report`
-- 下流パイプライン: `pipeline_daily_orders`, `pipeline_shipping`
-- 下流ダッシュボード: `orders_dashboard`
-
-### マイグレーション手順
-1. [ ] テスト環境でスキーマ変更を適用
-2. [ ] 下流パイプラインの互換性テストを実行
-3. [ ] 本番環境でスキーマ変更を適用
-4. [ ] 既存データのバックフィル（必要な場合）
-5. [ ] 下流パイプラインのデプロイ
-6. [ ] データ品質チェックの実行
-7. [ ] 廃止カラムの段階的削除（スケジュール設定）
-
-### ロールバック手順
-1. [ ] タイムトラベルで変更前のバージョンに戻す
-2. [ ] 下流パイプラインを前バージョンにロールバック
-```
-
-### Delta Lake タイムトラベルによるロールバック
-
-```python
-# 変更前のバージョンを確認
-spark.sql("DESCRIBE HISTORY silver.orders").show()
-
-# 特定バージョンに戻す
-spark.sql("RESTORE TABLE silver.orders TO VERSION AS OF 42")
-
-# タイムスタンプで戻す
-spark.sql("RESTORE TABLE silver.orders TO TIMESTAMP AS OF '2026-03-10T12:00:00'")
-```
+- Delta Lake のロールバックは、`DESCRIBE HISTORY` でバージョンを確認し、`RESTORE TABLE ... TO VERSION AS OF` または `TO TIMESTAMP AS OF` で戻す
 
 ---
 
